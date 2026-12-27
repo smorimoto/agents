@@ -1,22 +1,10 @@
-import { newWebSocketRpcSession, RpcTarget, type RpcStub } from "capnweb";
+import type { RpcStub } from "capnweb";
 import {
   CAPNWEB_TRANSPORT_SEND,
   capnWebTransportUrl,
-  type TransportClientEvents,
   type TransportHostPipe,
   type TransportMessage
 } from "./transport-protocol";
-
-/** Local root the host calls to deliver frames. */
-class Inbox extends RpcTarget implements TransportClientEvents {
-  constructor(private readonly socket: CapnWebSocket) {
-    super();
-  }
-
-  message(value: TransportMessage): void {
-    this.socket.dispatchEvent(new MessageEvent("message", { data: value }));
-  }
-}
 
 /**
  * A WebSocket-shaped client for the Cap'n Web connection transport.
@@ -51,25 +39,41 @@ export class CapnWebSocket extends EventTarget {
   onclose: ((event: CloseEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
 
-  readonly #socket: WebSocket;
-  readonly #root: RpcStub<TransportHostPipe>;
+  /** Null until `capnweb` has loaded and the inner socket is constructed. */
+  #session: { socket: WebSocket; root: RpcStub<TransportHostPipe> } | null =
+    null;
 
   constructor(url: string | URL, protocols?: string | string[]) {
     super();
     this.url = capnWebTransportUrl(url);
-    this.#socket = protocols
-      ? new WebSocket(this.url, protocols)
-      : new WebSocket(this.url);
-    this.#root = newWebSocketRpcSession<TransportHostPipe>(
-      this.#socket,
-      new Inbox(this)
-    );
-    this.#socket.addEventListener("open", () => {
+    void this.#connect(protocols);
+  }
+
+  async #connect(protocols?: string | string[]): Promise<void> {
+    let socket: WebSocket;
+    try {
+      const { openCapnWebSession } = await import("./capnweb-session");
+      // `close()` ran while capnweb was loading.
+      if (this.readyState !== CapnWebSocket.CONNECTING) {
+        throw new Error("Closed while connecting");
+      }
+      socket = protocols
+        ? new WebSocket(this.url, protocols)
+        : new WebSocket(this.url);
+      const root = openCapnWebSession(socket, (data) => {
+        this.dispatchEvent(new MessageEvent("message", { data }));
+      });
+      this.#session = { socket, root };
+    } catch {
+      this.#failToOpen();
+      return;
+    }
+    socket.addEventListener("open", () => {
       this.readyState = CapnWebSocket.OPEN;
-      this.protocol = this.#socket.protocol;
+      this.protocol = socket.protocol;
       this.dispatchEvent(new Event("open"));
     });
-    this.#socket.addEventListener("close", (event) => {
+    socket.addEventListener("close", (event) => {
       this.readyState = CapnWebSocket.CLOSED;
       this.dispatchEvent(
         new CloseEvent("close", {
@@ -79,9 +83,16 @@ export class CapnWebSocket extends EventTarget {
         })
       );
     });
-    this.#socket.addEventListener("error", () => {
+    socket.addEventListener("error", () => {
       this.dispatchEvent(new Event("error"));
     });
+  }
+
+  /** End as a native socket does when its handshake fails. */
+  #failToOpen(): void {
+    this.readyState = CapnWebSocket.CLOSED;
+    this.dispatchEvent(new Event("error"));
+    this.dispatchEvent(new CloseEvent("close", { code: 1006 }));
   }
 
   override dispatchEvent(event: Event): boolean {
@@ -96,14 +107,14 @@ export class CapnWebSocket extends EventTarget {
    * stub, a `ReadableStream` streams, and chained calls pipeline.
    */
   invoke(method: string, args: unknown[]): Promise<unknown> {
-    if (this.readyState !== CapnWebSocket.OPEN) {
+    if (this.readyState !== CapnWebSocket.OPEN || !this.#session) {
       return Promise.reject(new Error("Connection closed"));
     }
     // The root stub answers every property with a callable, so an unknown
     // method is only detected by the host, which rejects the call. The
     // result is an RpcPromise; resolve through a plain Promise so callers
     // hold nothing exotic.
-    const root = this.#root as unknown as Record<
+    const root = this.#session.root as unknown as Record<
       string,
       (...a: unknown[]) => unknown
     >;
@@ -111,10 +122,10 @@ export class CapnWebSocket extends EventTarget {
   }
 
   send(data: TransportMessage): void {
-    if (this.readyState !== CapnWebSocket.OPEN) {
+    if (this.readyState !== CapnWebSocket.OPEN || !this.#session) {
       throw new DOMException("WebSocket is not open", "InvalidStateError");
     }
-    void this.#root[CAPNWEB_TRANSPORT_SEND](data).catch(() => {
+    void this.#session.root[CAPNWEB_TRANSPORT_SEND](data).catch(() => {
       this.dispatchEvent(new Event("error"));
     });
   }
@@ -122,12 +133,13 @@ export class CapnWebSocket extends EventTarget {
   close(code?: number, reason?: string): void {
     if (this.readyState >= CapnWebSocket.CLOSING) return;
     this.readyState = CapnWebSocket.CLOSING;
+    if (!this.#session) return;
     try {
-      this.#root[Symbol.dispose]();
+      this.#session.root[Symbol.dispose]();
     } catch {
       // The session is already gone; closing the socket is enough.
     }
-    this.#socket.close(code, reason);
+    this.#session.socket.close(code, reason);
   }
 }
 
